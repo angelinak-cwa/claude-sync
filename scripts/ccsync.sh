@@ -101,13 +101,17 @@ detach() {
 # --- блокировка: в Orca одновременно работают несколько сессий ---------------
 
 LOCK="$STATE_DIR/lock"
+# Когда взята блокировка $1. Пока владелец ещё не записал since, берём время создания папки:
+# иначе since=0 и чужую свежую блокировку сочтут зависшей и снесут.
+lock_since() {
+  local s; s="$(cat "$1/since" 2>/dev/null)"
+  [ -n "$s" ] || s="$(stat -c %Y "$1" 2>/dev/null)"
+  printf '%s' "${s:-0}"
+}
 lock() {
   local tries="$1" i=0
   while ! mkdir "$LOCK" 2>/dev/null; do
-    local since now
-    since="$(cat "$LOCK/since" 2>/dev/null || echo 0)"
-    now="$(date +%s)"
-    if [ $((now - since)) -gt 300 ]; then
+    if [ $(($(date +%s) - $(lock_since "$LOCK"))) -gt 300 ]; then
       rm -rf "$LOCK"
       continue
     fi
@@ -119,6 +123,29 @@ lock() {
   trap 'rm -rf "$LOCK"' EXIT
 }
 unlock() { rm -rf "$LOCK"; trap - EXIT; }
+
+# Создание проектов, workspaces и вкладок в Orca — только одним процессом за раз. Отдельная блокировка,
+# чтобы долгий apply не задерживал обмен с репозиторием. Без неё два фоновых запуска оба видят, что
+# workspace нет, и Orca создаёт второй с суффиксом -2, а вкладки открываются дважды.
+# $1 — сколько секунд ждать; не дождались — пропускаем: идущий apply или следующая синхронизация всё сделают.
+ORCA_LOCK="$STATE_DIR/orca-lock"
+orca_apply() {
+  local tries="$1" i=0
+  while ! mkdir "$ORCA_LOCK" 2>/dev/null; do
+    if [ $(($(date +%s) - $(lock_since "$ORCA_LOCK"))) -gt 900 ]; then
+      rm -rf "$ORCA_LOCK"
+      continue
+    fi
+    i=$((i + 1))
+    [ "$i" -ge "$tries" ] && return 1
+    sleep 1
+  done
+  date +%s > "$ORCA_LOCK/since"
+  trap 'rm -rf "$ORCA_LOCK"' EXIT
+  orca_helper apply
+  rm -rf "$ORCA_LOCK"; trap - EXIT
+}
+ORCA_BUSY="Orca сейчас обновляет другой запуск ccsync — проекты и вкладки появятся, когда он закончит"
 
 # --- чаты и память: ~/.claude/projects ----------------------------------------
 
@@ -570,7 +597,7 @@ setup() {
   fi
   report
   unlock
-  orca_helper apply
+  orca_apply 60 || say "$ORCA_BUSY"
 }
 
 report() {
@@ -645,10 +672,10 @@ case "$MODE" in
     lock 30 || exit 0
     sync_all
     unlock
-    orca_helper apply >/dev/null ;;
+    orca_apply 1 >/dev/null ;;
   tabs)
     configured || exit 0
-    orca_helper apply ;;
+    orca_apply 60 || say "$ORCA_BUSY" ;;
   stop)
     configured || exit 0
     last="$(cat "$STATE_DIR/last-sync" 2>/dev/null || echo 0)"
@@ -667,7 +694,7 @@ case "$MODE" in
     unlock
     [ "$COMMIT_OK" = 1 ] && [ "$PULL_OK" = 1 ] && say "синхронизировано"
     report
-    orca_helper apply ;;
+    orca_apply 60 || say "$ORCA_BUSY" ;;
   *) say "неизвестная команда: $MODE"; exit 1 ;;
 esac
 exit 0
