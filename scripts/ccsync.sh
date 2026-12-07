@@ -229,7 +229,20 @@ open_sids() {
 }
 
 local_path() { local key="${1%%/*}" rest="${1#*/}"; printf '%s/%s%s/%s' "$LOCAL_ROOT" "$PREFIX" "${key#HOME}" "$rest"; }
-copy() { mkdir -p "$(dirname "$2")" && cp -p "$1" "$2"; }
+# GitHub не принимает файлы больше 100 МБ, и один такой файл не даёт отправить вообще ничего.
+# Поэтому файл больше MAX_BYTES в репозиторий не кладём: он остаётся только на этом компьютере,
+# а его имя попадает в $STATE_DIR/too-big (его показывают /ccsync:status и предупреждение в чате).
+MAX_BYTES="${CCSYNC_MAX_BYTES:-99614720}"   # 95 МБ
+fsize() { wc -c < "$1" 2>/dev/null | tr -d ' ' || echo 0; }
+note_big() { printf '%s\t%s\n' "$1" "$(( $2 / 1048576 ))" >> "$STATE_DIR/too-big.new"; }
+copy() {
+  case "$2" in
+    "$DATA"/*)
+      local n; n="$(fsize "$1")"
+      if [ "${n:-0}" -gt "$MAX_BYTES" ]; then note_big "${2#"$DATA"/}" "$n"; return 3; fi ;;
+  esac
+  mkdir -p "$(dirname "$2")" && cp -p "$1" "$2"
+}
 STAMP="$(date +%Y-%m-%d_%H%M)"
 
 # Сколько байт чата было одинаковым здесь и в репозитории при последней синхронизации.
@@ -275,7 +288,7 @@ reconcile() {
     case "$action" in
       L2R)
         keep_if_diverged "$r" "$l" "$p"
-        copy "$l" "$r"
+        copy "$l" "$r" || continue
         s="$(chat_sid "$p")"; [ -n "$s" ] && set_known "$s" "$(wc -c < "$l")" ;;
       R2L)
         keep_if_diverged "$l" "$r" "$p"
@@ -431,7 +444,9 @@ scope_files() {
 # Причина последней ошибки git (строка «fatal:»/«error:», иначе последняя непустая) — для отчёта и /ccsync:status.
 GIT_ERR=""
 git_fail() {
-  GIT_ERR="$(grep -E '^(fatal|error):' "$STATE_DIR/git.err" 2>/dev/null | head -n1)"
+  # Причину отказа сервер пишет строкой «remote: error:» (например, «File … exceeds GitHub's file size limit»).
+  GIT_ERR="$(grep -E '^remote: error:' "$STATE_DIR/git.err" 2>/dev/null | grep -Ev 'Trace:|See http' | head -n1)"
+  [ -n "$GIT_ERR" ] || GIT_ERR="$(grep -E '^(fatal|error):' "$STATE_DIR/git.err" 2>/dev/null | head -n1)"
   [ -n "$GIT_ERR" ] || GIT_ERR="$(grep -v '^[[:space:]]*$' "$STATE_DIR/git.err" 2>/dev/null | tail -n1)"
 }
 
@@ -452,8 +467,40 @@ unstick() {
   return 0
 }
 
+# Страховка на случай, если большой файл уже лежит в папке репозитория (попал туда до этой проверки
+# или пришёл не через copy): отслеживаемый возвращаем к последней отправленной версии, новый —
+# прячем от git через блок в .git/info/exclude. Сам файл на компьютере не трогаем.
+hold_big() {
+  local ex="$DATA/.git/info/exclude" f rel big=""
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    rel="${f#"$DATA"/}"
+    note_big "$rel" "$(fsize "$f")"
+    if git -C "$DATA" cat-file -e "HEAD:$rel" 2>/dev/null; then
+      git -C "$DATA" checkout -q HEAD -- "$rel" 2>/dev/null
+    else
+      big="$big/$(printf '%s' "$rel" | sed 's/[][*?\\!#]/\\&/g')
+"
+    fi
+  done <<EOF
+$(find "$DATA" -path "$DATA/.git" -prune -o -type f -size +"${MAX_BYTES}"c -print 2>/dev/null)
+EOF
+  mkdir -p "$DATA/.git/info"
+  { awk '/^# ccsync: big files$/ { skip=1; next } /^# ccsync: end$/ { skip=0; next } !skip' "$ex" 2>/dev/null
+    if [ -n "$big" ]; then printf '# ccsync: big files\n%s# ccsync: end\n' "$big"; fi
+  } > "$ex.ccsync" && mv "$ex.ccsync" "$ex"
+}
+
+# Список больших файлов этой синхронизации становится текущим (или исчезает, если их больше нет).
+finish_big() {
+  if [ -s "$STATE_DIR/too-big.new" ]; then sort -t "$(printf '\t')" -k1,1 -u "$STATE_DIR/too-big.new" > "$STATE_DIR/too-big"
+  else rm -f "$STATE_DIR/too-big"; fi
+  rm -f "$STATE_DIR/too-big.new"
+}
+
 COMMIT_OK=1
 commit_all() {
+  hold_big
   git -C "$DATA" add -A >/dev/null 2>"$STATE_DIR/git.err" || { git_fail; COMMIT_OK=0; return; }
   git -C "$DATA" diff --cached --quiet \
     || git -C "$DATA" commit -qm "sync: $MACHINE $(date '+%Y-%m-%d %H:%M')" >/dev/null 2>"$STATE_DIR/git.err" \
@@ -471,11 +518,13 @@ pull() {
   fi
 }
 
-push() { git -C "$DATA" push -q >/dev/null 2>"$STATE_DIR/git.err" || { git_fail; PULL_OK=0; }; }
+# Без -q: при отказе нужен ответ сервера («remote: error: …»); прогресс вне терминала git не пишет.
+push() { git -C "$DATA" push >/dev/null 2>"$STATE_DIR/git.err" || { git_fail; PULL_OK=0; }; }
 
 # Сначала забираем чужое, потом сверяем с локальным: так правка одного и того же файла
 # на двух компьютерах попадает в сверку как конфликт, а не теряется при rebase.
 sync_all() {
+  rm -f "$STATE_DIR/too-big.new"
   pull
   orca_helper snapshot >/dev/null
   apply_aliases
@@ -483,6 +532,7 @@ sync_all() {
   sync3 global "$CLAUDE_DIR" "$DATA/global" list_global scope_global
   sync3 files "$HOME_DIR" "$DATA/files" list_files scope_files
   commit_all
+  finish_big
   if [ "$PULL_OK" = 1 ] && ! git -C "$DATA" push -q >/dev/null 2>&1; then
     # Кто-то успел отправить своё между нашими pull и push.
     pull
@@ -622,8 +672,41 @@ status() {
   [ -f "$STATE_DIR/last-error" ] && say "последняя попытка не удалась: $(cat "$STATE_DIR/last-error")"
   say "проектов в репозитории: $(ls "$REPO_ROOT" 2>/dev/null | wc -l | tr -d ' '), чатов: $(find "$REPO_ROOT" -name '*.jsonl' -not -path '*/subagents/*' 2>/dev/null | wc -l | tr -d ' ')"
   say "отправка: $([ "$INTERVAL" -gt 0 ] && echo "не чаще раза в $INTERVAL с" || echo "после каждого ответа")"
+  [ -s "$STATE_DIR/too-big" ] && say "не отправляются (больше 95 МБ, GitHub такие не принимает), остаются только на этом компьютере: $(big_list)"
   [ -d "$DATA/conflicts" ] && say "есть сохранённые конфликты: $DATA/conflicts"
   orca_helper status
+  return 0
+}
+
+big_list() { awk -F '\t' '{ printf "%s%s (%s МБ)", (NR>1 ? ", " : ""), $1, $2 }' "$STATE_DIR/too-big"; }
+fmt_time() { date -d "@$1" '+%d.%m %H:%M' 2>/dev/null || date -r "$1" '+%d.%m %H:%M' 2>/dev/null || echo "?"; }
+json_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\t\r\n' '   '; }
+
+# Предупреждение, которое видит человек (systemMessage хука UserPromptSubmit), а не только Claude:
+#   синхронизация не проходит дольше 30 минут — не чаще раза в час или сразу, если причина сменилась;
+#   появился новый файл, который не отправляется из-за размера, — один раз.
+warn_message() {
+  local now last msg="" err
+  now="$(date +%s)"
+  if [ -f "$STATE_DIR/last-error" ]; then
+    last="$(cat "$STATE_DIR/last-sync" 2>/dev/null || echo 0)"
+    err="$(cat "$STATE_DIR/last-error")"
+    if [ $((now - last)) -gt 1800 ]; then
+      if [ "$err" != "$(cat "$STATE_DIR/warned-error" 2>/dev/null)" ] \
+         || [ $((now - $(mtime "$STATE_DIR/warned-error"))) -gt 3600 ]; then
+        msg="синхронизация не проходит с $(fmt_time "$last"). Причина: ${err#* * }. Данные на этом компьютере целы; запусти /ccsync:status или покажи это тому, кто настраивал."
+        printf '%s' "$err" > "$STATE_DIR/warned-error"
+      fi
+    fi
+  else
+    rm -f "$STATE_DIR/warned-error"
+  fi
+  if [ -s "$STATE_DIR/too-big" ] && ! cmp -s "$STATE_DIR/too-big" "$STATE_DIR/too-big.warned"; then
+    msg="${msg:+$msg }не отправляются на другой компьютер (больше 95 МБ, GitHub такие не принимает): $(big_list). Остальное синхронизируется."
+    cp "$STATE_DIR/too-big" "$STATE_DIR/too-big.warned"
+  fi
+  [ -s "$STATE_DIR/too-big" ] || rm -f "$STATE_DIR/too-big.warned"
+  [ -n "$msg" ] && printf '{"systemMessage":"ccsync: %s"}\n' "$(json_esc "$msg")"
   return 0
 }
 
@@ -666,6 +749,7 @@ case "$MODE" in
         exit 0
       fi
     fi
+    warn_message
     detach bg ;;
   bg)
     configured || exit 0
